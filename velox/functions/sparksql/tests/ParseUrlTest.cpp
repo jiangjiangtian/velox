@@ -263,6 +263,12 @@ TEST_F(ParseUrlTest, malformedUtf8) {
       "http://h/p?a=\xC3\""};
   const std::vector<std::string> validUrls = {
       "http://h/p\xC0\xA0", "http://h/p\xC0\x80"};
+  const std::vector<std::string> malformedValues = {
+      "foo\xE4\xB8xyz",
+      "\xE4\xB8",
+      "foo\xB4xyz",
+      "foo\xC0\xA0xyz",
+  };
   for (const bool ansiEnabled : {false, true}) {
     queryCtx_->testingOverrideConfigUnsafe(
         {{SparkQueryConfig::qualify(SparkQueryConfig::kAnsiEnabled),
@@ -281,6 +287,23 @@ TEST_F(ParseUrlTest, malformedUtf8) {
       SCOPED_TRACE(url);
       EXPECT_EQ(url.substr(8), parseUrl(url, "PATH"));
     }
+    // Both key paths must preserve the original bytes up to '&' or query end.
+    for (const auto& value : malformedValues) {
+      for (const auto& suffix : {"&b=2", ""}) {
+        const auto url = "http://h/p?a=" + value + suffix;
+        SCOPED_TRACE(url);
+        EXPECT_EQ(value, parseUrlQuery(url, "a"));
+        EXPECT_EQ(value, parseUrlQuery(url, "[a]"));
+        EXPECT_EQ(
+            value,
+            evaluateOnce<std::string>(
+                "parse_url(c0, 'QUERY', '[a]')",
+                std::optional<std::string>(url)));
+      }
+    }
+    EXPECT_EQ(
+        "foo\xE4\xB8xyz",
+        parseUrlQuery("http://h/p?b=foo\xE4\xB8xyz&c=2", "a|b"));
   }
 }
 
@@ -464,11 +487,11 @@ TEST_F(ParseUrlTest, javaSchemeAndComponentEdgeCases) {
 }
 
 // Pins the three-argument form: the part must be exactly QUERY and the
-// value is extracted with the (&|^)key=([^&]*) regex over the raw query.
+// result must match group 2 of Spark's (&|^)key=([^&]*) pattern.
 TEST_F(ParseUrlTest, queryKeyExtraction) {
   EXPECT_EQ("1", parseUrlQuery("http://h/p?a=1&&b=2", "a"));
   EXPECT_EQ("2", parseUrlQuery("http://h/p?a=1&&b=2", "b"));
-  // An empty key is not special-cased: the regex becomes (&|^)=([^&]*).
+  // An empty key still requires '=' at a parameter boundary.
   EXPECT_EQ(std::nullopt, parseUrlQuery("http://h/p?a=1&&b=2", ""));
   EXPECT_EQ("", parseUrlQuery("http://h/p?=&b=2", ""));
   // A key present with an empty value yields an empty string, and a key
@@ -955,6 +978,22 @@ TEST_F(ParseUrlTest, regexMetacharacterKey) {
   // The '=' after the key is a literal, so 'b*' matching empty still
   // leaves no '=' to match: 'ab*' does not hit a bare 'a'.
   EXPECT_EQ(std::nullopt, parseUrlQuery("http://h/p?a", "ab*"));
+
+  // Only the 'b' branch includes the value capture. Matching 'a' leaves
+  // group 2 unset, which yields NULL rather than an empty string.
+  EXPECT_EQ(std::nullopt, parseUrlQuery("http://h/p?a=1", "a|b"));
+  EXPECT_EQ(
+      std::nullopt,
+      evaluateOnce<std::string>(
+          "parse_url(c0, 'QUERY', 'a|b')",
+          std::optional<std::string>("http://h/p?a=1")));
+  EXPECT_EQ("2", parseUrlQuery("http://h/p?b=2", "a|b"));
+
+  // A capture in the key becomes group 2, even when it matches an empty string.
+  EXPECT_EQ("", parseUrlQuery("http://h/p?a=1", "()a"));
+  EXPECT_EQ("a", parseUrlQuery("http://h/p?a=123", "(a)"));
+  EXPECT_EQ(std::nullopt, parseUrlQuery("http://h/p?b=1", "(a)|(b)"));
+  EXPECT_EQ("a", parseUrlQuery("http://h/p?a=1", "(a)|(b)"));
 }
 
 // Pins IPv6 literal shapes beyond '::1': the unspecified address,

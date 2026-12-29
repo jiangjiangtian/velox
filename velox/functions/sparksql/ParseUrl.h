@@ -26,6 +26,7 @@
 
 #include "velox/functions/Udf.h"
 #include "velox/functions/lib/Re2Functions.h"
+#include "velox/functions/sparksql/AnsiMode.h"
 #include "velox/functions/sparksql/SparkQueryConfig.h"
 #include "velox/functions/sparksql/UrlParser.h"
 
@@ -36,8 +37,8 @@ namespace facebook::velox::functions::sparksql {
 /// Extracts a part of a URL, reproducing the semantics of Spark's ParseUrl
 /// expression: the URL is parsed with java.net.URI rules (see parseUrl)
 /// and every part is returned in its raw, still percent-encoded form. The
-/// three-argument form extracts a query parameter with the same
-/// (&|^)key=([^&]*) regex Spark compiles.
+/// three-argument form reproduces group 2 of Spark's (&|^)key=([^&]*)
+/// pattern while preserving the raw bytes of the query value.
 template <typename T>
 struct ParseUrlFunction {
   VELOX_DEFINE_FUNCTION_TYPES(T);
@@ -162,22 +163,27 @@ struct ParseUrlFunction {
       const std::string queryPattern = buildQueryPattern(keyValue);
       pattern = cache_.findOrCompile(StringView(queryPattern));
     }
-    re2::StringPiece value;
+    re2::StringPiece capture;
     if (!RE2::PartialMatch(
-            re2::StringPiece(parsed->query->data(), parsed->query->size()),
+            re2::StringPiece(query.data(), query.size()),
             *pattern,
             nullptr,
-            &value)) {
+            &capture)) {
       return false;
     }
-    // A non-participating capture group yields a null result, matching
-    // java.util.regex's Matcher.group(2) returning null.
-    if (value.data() == nullptr) {
+    // An unmatched group yields NULL, unlike a group matching an empty string.
+    if (capture.data() == nullptr) {
       return false;
     }
-    // The capture is a slice of the query, which is a slice of the URL
-    // argument, so it can be stored without copying.
-    output.setNoCopy(StringView(value.data(), value.size()));
+
+    // Spark returns group 2. It marks the value start unless the key has
+    // capturing groups, in which case it is the first capture in the key.
+    if (pattern->NumberOfCapturingGroups() == 2) {
+      const auto valueStart = capture.data() - query.data();
+      assignOutput(output, queryValue(query.substr(valueStart)));
+    } else {
+      assignOutput(output, std::string_view(capture.data(), capture.size()));
+    }
     return true;
   }
 
@@ -199,7 +205,9 @@ struct ParseUrlFunction {
   using UrlOffsets = std::array<std::optional<UrlSlice>, kComponents.size()>;
 
   static constexpr std::string_view kRegexPrefix = "(&|^)";
-  static constexpr std::string_view kRegexSuffix = "=([^&]*)";
+  // Mark the value start with an empty capture because RE2's [^&]* stops
+  // at malformed UTF-8 bytes.
+  static constexpr std::string_view kRegexSuffix = "=()";
 
   // Regex metacharacters; a key containing any of them must go through the
   // regex path. The same set the regexp functions use for their fast paths.
@@ -246,8 +254,8 @@ struct ParseUrlFunction {
   // Returns nullptr for an invalid URL; in ANSI mode an invalid URL fails
   // the query instead, matching Spark's ParseUrl failOnError behavior.
   ParsedUrl* parseUrlArg(const arg_type<Varchar>& urlStr) {
+    const std::string_view url(urlStr.data(), urlStr.size());
     if (constUrl_.has_value()) {
-      const std::string_view url(urlStr.data(), urlStr.size());
       for (size_t i = 0; i < kComponents.size(); ++i) {
         const auto& slice = (*constUrl_)[i];
         auto& component = parsedScratch_.*kComponents[i];
@@ -258,22 +266,9 @@ struct ParseUrlFunction {
       }
       return &parsedScratch_;
     }
-    if (constUrlInvalid_) {
-      if (ansiEnabled_) {
-        VELOX_USER_FAIL(
-            "The url is invalid: {}",
-            std::string_view(urlStr.data(), urlStr.size()));
-      }
-      return nullptr;
-    }
     // parseUrl resets the scratch state itself.
-    if (!parseUrl(
-            std::string_view(urlStr.data(), urlStr.size()), parsedScratch_)) {
-      if (ansiEnabled_) {
-        VELOX_USER_FAIL(
-            "The url is invalid: {}",
-            std::string_view(urlStr.data(), urlStr.size()));
-      }
+    if (constUrlInvalid_ || !parseUrl(url, parsedScratch_)) {
+      ansiUserFail(ansiEnabled_, "The url is invalid: {}", url);
       return nullptr;
     }
     return &parsedScratch_;
@@ -293,10 +288,12 @@ struct ParseUrlFunction {
         key.find_first_of(kReservedChars) == std::string_view::npos;
   }
 
-  // Extracts the value of a plain key from the query string by scanning for
-  // 'key=' at the start of the query or right after a '&'; the value runs
-  // to the next '&' or the end of the query. This matches the semantics of
-  // the (&|^)key=([^&]*) pattern compiled for the regex path.
+  // Returns the raw bytes from the value start to the next '&' or query end.
+  static std::string_view queryValue(std::string_view input) {
+    return input.substr(0, input.find('&'));
+  }
+
+  // Matches 'key=' only at the start of the query or right after an '&'.
   static bool extractPlainKey(
       out_type<Varchar>& output,
       std::string_view query,
@@ -309,12 +306,7 @@ struct ParseUrlFunction {
       const bool atBoundary = keyStart == 0 || query[keyStart - 1] == '&';
       const size_t afterKey = keyStart + key.size();
       if (atBoundary && afterKey < query.size() && query[afterKey] == '=') {
-        const size_t valueStart = afterKey + 1;
-        const auto valueEnd = query.find('&', valueStart);
-        const size_t valueSize =
-            (valueEnd == std::string_view::npos ? query.size() : valueEnd) -
-            valueStart;
-        output.setNoCopy(StringView(query.data() + valueStart, valueSize));
+        assignOutput(output, queryValue(query.substr(afterKey + 1)));
         return true;
       }
       position = keyStart + 1;
@@ -328,8 +320,7 @@ struct ParseUrlFunction {
     output.setNoCopy(StringView(value.data(), value.size()));
   }
 
-  // Builds the query-parameter extraction regex for key: the same
-  // (&|^)key=([^&]*) pattern Spark compiles.
+  // Insert the key verbatim to preserve capture numbering and alternation.
   static std::string buildQueryPattern(std::string_view key) {
     return fmt::format("{}{}{}", kRegexPrefix, key, kRegexSuffix);
   }
